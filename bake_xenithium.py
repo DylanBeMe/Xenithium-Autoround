@@ -2,9 +2,12 @@
 """
 xenithium-autoround — Streaming GPU AutoRound W4A16/W4A8 quantizer for Xenithium & B-Line.
 
-Converts BF16 Qwen4-MoE / Agnes-MoE checkpoints (e.g. Qwen4-35B-A3B, Agent-Venus-35BA3B,
-Agnes-3.1-Flash) directly into native Xenithium / B-Line format on a single consumer or
-Colab GPU (T4 / L4 / A100) with minimal disk footprint:
+Built and validated for Qwen4-MoE / Agnes-MoE checkpoints (e.g. Qwen4-35B-A3B,
+Agent-Venus-35BA3B, Agnes-3.1-Flash, and their fine-tunes), with experimental best-effort
+auto-detection for other SwiGLU MoE layouts (model.layers.*, per-expert 2D gate/up/down
+or w1/w3/w2). Non-Qwen4 models are experimental and success is not guaranteed.
+
+Runs on a single consumer or Colab GPU (T4 / L4 / A100) with minimal disk footprint:
 
   1. PLE n-gram table -> ple-int4-00..07.safetensors (10.7 GiB, Xenithium v0.5.0+)
                       or ple-int8-00..07.safetensors (19.7 GiB, Xenithium & B-Line)
@@ -33,7 +36,73 @@ from huggingface_hub import HfApi, hf_hub_download
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-K_PREFIX = "model.language_model."
+DEFAULT_PREFIX = "model.language_model."
+
+
+def detect_moe_layout(wm: dict[str, str], forced_prefix: str | None = None) -> tuple[str, str, str]:
+    """
+    Auto-detect (layer_prefix, moe_infix, layout_kind) from weight_map.
+    Returns:
+      layer_prefix: e.g. 'model.language_model.' or 'model.'
+      moe_infix:    e.g. 'mlp.' or 'block_sparse_moe.' or 'feed_forward.'
+      layout_kind:  'fused_3d' | 'split_gu_2d' | 'split_w123_2d'
+    """
+    prefixes = [forced_prefix] if forced_prefix else ["model.language_model.", "model.", ""]
+    infixes = ["mlp.", "block_sparse_moe.", "feed_forward."]
+    for pref in prefixes:
+        for inf in infixes:
+            base = f"{pref}layers.0.{inf}experts."
+            if f"{base}gate_up_proj" in wm and f"{base}down_proj" in wm:
+                return pref, inf, "fused_3d"
+            if f"{base}0.gate_proj.weight" in wm and f"{base}0.up_proj.weight" in wm and f"{base}0.down_proj.weight" in wm:
+                return pref, inf, "split_gu_2d"
+            if f"{base}0.w1.weight" in wm and f"{base}0.w3.weight" in wm and f"{base}0.w2.weight" in wm:
+                return pref, inf, "split_w123_2d"
+    # Fallback scan for any layer index (in case layer 0 is dense)
+    for k in wm:
+        for pref in prefixes:
+            if not k.startswith(f"{pref}layers."):
+                continue
+            rest = k[len(f"{pref}layers."):]
+            parts = rest.split(".", 1)
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            tail = parts[1]
+            for inf in infixes:
+                if tail == f"{inf}experts.gate_up_proj":
+                    return pref, inf, "fused_3d"
+                if tail == f"{inf}experts.0.gate_proj.weight":
+                    return pref, inf, "split_gu_2d"
+                if tail == f"{inf}experts.0.w1.weight":
+                    return pref, inf, "split_w123_2d"
+    raise RuntimeError(
+        "Could not detect routed SwiGLU MoE expert tensors in weight_map. "
+        "This tool is built for Qwen4-MoE / Agnes-MoE (and experimental SwiGLU MoEs)."
+    )
+
+
+def find_moe_layers(wm: dict[str, str], layer_prefix: str, moe_infix: str, layout_kind: str) -> list[int]:
+    suffix = {
+        "fused_3d": f"{moe_infix}experts.gate_up_proj",
+        "split_gu_2d": f"{moe_infix}experts.0.gate_proj.weight",
+        "split_w123_2d": f"{moe_infix}experts.0.w1.weight",
+    }[layout_kind]
+    layers = []
+    head = f"{layer_prefix}layers."
+    for k in wm:
+        if k.startswith(head) and k.endswith("." + suffix):
+            mid = k[len(head) : -(len(suffix) + 1)]
+            if mid.isdigit():
+                layers.append(int(mid))
+    return sorted(set(layers))
+
+
+def is_routed_expert_key(name: str) -> bool:
+    return (
+        ".mlp.experts." in name
+        or ".block_sparse_moe.experts." in name
+        or ".feed_forward.experts." in name
+    )
 
 
 def log(msg: str) -> None:
@@ -289,8 +358,14 @@ def is_ple_tab(name: str) -> bool:
     )
 
 
-def patch_config_for_xenithium(cfg: dict, ple_mode: str, gdn4: bool, keep_auto_map: bool) -> dict:
-    """Adapt Agnes-MoE / Qwen4-MoE config.json to Xenithium's qwen4_moe loader schema."""
+def patch_config_for_xenithium(
+    cfg: dict,
+    ple_mode: str,
+    gdn4: bool,
+    keep_auto_map: bool,
+    layer_prefix: str = DEFAULT_PREFIX,
+) -> dict:
+    """Adapt Agnes-MoE / Qwen4-MoE (and experimental MoE) config.json to Xenithium schema."""
     if cfg.get("model_type") == "agnes_moe":
         cfg["model_type"] = "qwen4_moe"
         cfg["architectures"] = ["Qwen4MoeForConditionalGeneration"]
@@ -333,7 +408,7 @@ def patch_config_for_xenithium(cfg: dict, ple_mode: str, gdn4: bool, keep_auto_m
         "act_bits": 8,
         "act_group_size": 128,
         "act_dynamic": True,
-        "block_name_to_quantize": "model.language_model.layers",
+        "block_name_to_quantize": f"{layer_prefix}layers",
         "xenithium_bake": "round-64",
         "xenithium_note": note,
     }
@@ -346,9 +421,10 @@ def stage_trunk(
     ple_mode: str,
     gdn4: bool,
     keep_auto_map: bool,
+    layer_prefix: str,
 ) -> None:
     log("=== STAGE 2: Trunk BF16 + config.json + tokenizer files ===")
-    trunk_keys = [k for k in wm if ".mlp.experts." not in k and not is_ple_tab(k)]
+    trunk_keys = [k for k in wm if not is_routed_expert_key(k) and not is_ple_tab(k)]
     log(f"Trunk tensors: {len(trunk_keys)}")
 
     if "trunk-00.safetensors" not in ctx.done_files:
@@ -411,7 +487,9 @@ def stage_trunk(
         if fn == "config.json":
             with open(p, "r") as f:
                 cfg = json.load(f)
-            cfg = patch_config_for_xenithium(cfg, ple_mode=ple_mode, gdn4=gdn4, keep_auto_map=keep_auto_map)
+            cfg = patch_config_for_xenithium(
+                cfg, ple_mode=ple_mode, gdn4=gdn4, keep_auto_map=keep_auto_map, layer_prefix=layer_prefix
+            )
             out_cfg = ctx.out_dir / "config.json"
             with open(out_cfg, "w") as f:
                 json.dump(cfg, f, indent=2)
@@ -581,7 +659,7 @@ def tune_linear_matrix(
     return best_q, best_s, rtn_loss, best_loss
 
 
-def stage_gdn4(ctx: BakeContext, wm: dict[str, str], iters: int = 200) -> None:
+def stage_gdn4(ctx: BakeContext, wm: dict[str, str], layer_prefix: str, iters: int = 200) -> None:
     out_name = "gdn-w4.safetensors"
     log(f"=== STAGE 3: GDN Projections -> {out_name} (AutoRound W4 g128 sym, iters={iters}) ===")
     if out_name in ctx.done_files:
@@ -592,7 +670,7 @@ def stage_gdn4(ctx: BakeContext, wm: dict[str, str], iters: int = 200) -> None:
         {
             int(k.split(".layers.")[1].split(".")[0])
             for k in wm
-            if k.startswith(K_PREFIX) and ".linear_attn.in_proj_qkv.weight" in k
+            if k.startswith(layer_prefix) and ".linear_attn.in_proj_qkv.weight" in k
         }
     )
     if not gdn_layers:
@@ -607,7 +685,7 @@ def stage_gdn4(ctx: BakeContext, wm: dict[str, str], iters: int = 200) -> None:
     for l in gdn_layers:
         t0 = time.time()
         mods = ["in_proj_qkv", "in_proj_z", "out_proj"]
-        keys = [f"{K_PREFIX}layers.{l}.linear_attn.{m}.weight" for m in mods]
+        keys = [f"{layer_prefix}layers.{l}.linear_attn.{m}.weight" for m in mods]
         needed_files = {wm[k] for k in keys}
         for fn in sorted(needed_files):
             ctx.fetch_src_file(fn)
@@ -618,7 +696,7 @@ def stage_gdn4(ctx: BakeContext, wm: dict[str, str], iters: int = 200) -> None:
                 w = sf.get_tensor(k)
             q_i8, s_f16, r_loss, b_loss = tune_linear_matrix(w, iters=iters, seed=1337 + l * 10 + mods.index(m))
             qw, qz, sc = gptq_pack_gpu(q_i8, s_f16)
-            base = f"{K_PREFIX}layers.{l}.linear_attn.{m}"
+            base = f"{layer_prefix}layers.{l}.linear_attn.{m}"
             out_tensors[base + ".qweight"] = qw
             out_tensors[base + ".qzeros"] = qz
             out_tensors[base + ".scales"] = sc
@@ -771,10 +849,84 @@ def tune_expert_batch(
     return best_gu_q, best_gu_s, best_dn_q, best_dn_s, rtn_loss, best_loss
 
 
+def load_layer_experts(
+    ctx: BakeContext,
+    wm: dict[str, str],
+    prefix: str,
+    moe_infix: str,
+    layout_kind: str,
+    layer_idx: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, set[str], tuple[str, str, str]]:
+    """
+    Load one layer's routed experts into unified [E, 2I, H], [E, H, I] tensors plus optional router [E, H].
+    Returns (gu_all, dn_all, rt_all, needed_files, (gate_name, up_name, down_name)).
+    """
+    lbase = f"{prefix}layers.{layer_idx}.{moe_infix}"
+    rt_candidates = [f"{lbase}gate.weight", f"{lbase}router.weight"]
+    rt_key = next((k for k in rt_candidates if k in wm), None)
+
+    if layout_kind == "fused_3d":
+        gu_key = f"{lbase}experts.gate_up_proj"
+        dn_key = f"{lbase}experts.down_proj"
+        keys = [gu_key, dn_key] + ([rt_key] if rt_key else [])
+        needed_files = {wm[k] for k in keys}
+        for fn in sorted(needed_files):
+            ctx.fetch_src_file(fn)
+        with safe_open(str(ctx.cache_dir / wm[gu_key]), framework="pt", device="cpu") as sf:
+            gu_all = sf.get_tensor(gu_key)
+        with safe_open(str(ctx.cache_dir / wm[dn_key]), framework="pt", device="cpu") as sf:
+            dn_all = sf.get_tensor(dn_key)
+        out_names = ("gate_proj", "up_proj", "down_proj")
+    else:
+        g_nm, u_nm, d_nm = ("gate_proj", "up_proj", "down_proj") if layout_kind == "split_gu_2d" else ("w1", "w3", "w2")
+        n_exp = 0
+        while f"{lbase}experts.{n_exp}.{g_nm}.weight" in wm:
+            n_exp += 1
+        keys = []
+        for e in range(n_exp):
+            keys.extend([
+                f"{lbase}experts.{e}.{g_nm}.weight",
+                f"{lbase}experts.{e}.{u_nm}.weight",
+                f"{lbase}experts.{e}.{d_nm}.weight",
+            ])
+        if rt_key:
+            keys.append(rt_key)
+        needed_files = {wm[k] for k in keys}
+        for fn in sorted(needed_files):
+            ctx.fetch_src_file(fn)
+
+        # Open each shard once for speed
+        handles = {fn: safe_open(str(ctx.cache_dir / fn), framework="pt", device="cpu") for fn in needed_files}
+        try:
+            gu_list, dn_list = [], []
+            for e in range(n_exp):
+                gk = f"{lbase}experts.{e}.{g_nm}.weight"
+                uk = f"{lbase}experts.{e}.{u_nm}.weight"
+                dk = f"{lbase}experts.{e}.{d_nm}.weight"
+                g_t = handles[wm[gk]].get_tensor(gk)
+                u_t = handles[wm[uk]].get_tensor(uk)
+                d_t = handles[wm[dk]].get_tensor(dk)
+                gu_list.append(torch.cat([g_t, u_t], dim=0))
+                dn_list.append(d_t)
+            gu_all = torch.stack(gu_list, dim=0)
+            dn_all = torch.stack(dn_list, dim=0)
+        finally:
+            handles.clear()
+        out_names = (g_nm, u_nm, d_nm)
+
+    rt_all = None
+    if rt_key:
+        with safe_open(str(ctx.cache_dir / wm[rt_key]), framework="pt", device="cpu") as sf:
+            rt_all = sf.get_tensor(rt_key)
+    return gu_all, dn_all, rt_all, needed_files, out_names
+
+
 def bake_one_expert_layer(
     ctx: BakeContext,
     wm: dict[str, str],
     prefix: str,
+    moe_infix: str,
+    layout_kind: str,
     layer_idx: int,
     out_name: str,
     iters: int = 200,
@@ -785,22 +937,9 @@ def bake_one_expert_layer(
         return
 
     t0 = time.time()
-    gu_key = f"{prefix}layers.{layer_idx}.mlp.experts.gate_up_proj"
-    dn_key = f"{prefix}layers.{layer_idx}.mlp.experts.down_proj"
-    rt_key = f"{prefix}layers.{layer_idx}.mlp.gate.weight"
-    keys = [gu_key, dn_key] + ([rt_key] if rt_key in wm else [])
-    needed_files = {wm[k] for k in keys}
-    for fn in sorted(needed_files):
-        ctx.fetch_src_file(fn)
-
-    with safe_open(str(ctx.cache_dir / wm[gu_key]), framework="pt", device="cpu") as sf:
-        gu_all = sf.get_tensor(gu_key)
-    with safe_open(str(ctx.cache_dir / wm[dn_key]), framework="pt", device="cpu") as sf:
-        dn_all = sf.get_tensor(dn_key)
-    rt_all = None
-    if rt_key in wm:
-        with safe_open(str(ctx.cache_dir / wm[rt_key]), framework="pt", device="cpu") as sf:
-            rt_all = sf.get_tensor(rt_key)
+    gu_all, dn_all, rt_all, needed_files, (g_nm, u_nm, d_nm) = load_layer_experts(
+        ctx, wm, prefix, moe_infix, layout_kind, layer_idx
+    )
 
     E, twoI, H = gu_all.shape
     I = twoI // 2
@@ -821,21 +960,21 @@ def bake_one_expert_layer(
 
         for j in range(e1 - e0):
             e = e0 + j
-            base = f"{prefix}layers.{layer_idx}.mlp.experts.{e}."
+            base = f"{prefix}layers.{layer_idx}.{moe_infix}experts.{e}."
             qw, qz, sc = gptq_pack_gpu(gu_q[j, :I, :], gu_s[j, :I, :])
-            out_tensors[base + "gate_proj.qweight"] = qw
-            out_tensors[base + "gate_proj.qzeros"] = qz
-            out_tensors[base + "gate_proj.scales"] = sc
+            out_tensors[base + f"{g_nm}.qweight"] = qw
+            out_tensors[base + f"{g_nm}.qzeros"] = qz
+            out_tensors[base + f"{g_nm}.scales"] = sc
 
             qw, qz, sc = gptq_pack_gpu(gu_q[j, I:, :], gu_s[j, I:, :])
-            out_tensors[base + "up_proj.qweight"] = qw
-            out_tensors[base + "up_proj.qzeros"] = qz
-            out_tensors[base + "up_proj.scales"] = sc
+            out_tensors[base + f"{u_nm}.qweight"] = qw
+            out_tensors[base + f"{u_nm}.qzeros"] = qz
+            out_tensors[base + f"{u_nm}.scales"] = sc
 
             qw, qz, sc = gptq_pack_gpu(dn_q[j], dn_s[j])
-            out_tensors[base + "down_proj.qweight"] = qw
-            out_tensors[base + "down_proj.qzeros"] = qz
-            out_tensors[base + "down_proj.scales"] = sc
+            out_tensors[base + f"{d_nm}.qweight"] = qw
+            out_tensors[base + f"{d_nm}.qzeros"] = qz
+            out_tensors[base + f"{d_nm}.scales"] = sc
 
     out_path = ctx.out_dir / out_name
     save_file(out_tensors, str(out_path), metadata={"format": "pt", "xenithium_scheme": "auto_round_w4_g128_sym"})
@@ -847,16 +986,31 @@ def bake_one_expert_layer(
     ctx.cleanup_shards(needed_files)
 
 
-def stage_experts(ctx: BakeContext, wm: dict[str, str], iters: int = 200, batch_experts: int = 16) -> int:
-    n_layers = 0
-    while f"{K_PREFIX}layers.{n_layers}.mlp.experts.gate_up_proj" in wm:
-        n_layers += 1
-    log(f"=== STAGE 4: Routed Experts ({n_layers} layers + MTP) AutoRound W4A16 (iters={iters}) ===")
-    for l in range(n_layers):
-        bake_one_expert_layer(ctx, wm, K_PREFIX, l, f"experts-L{l:02d}.safetensors", iters=iters, batch_experts=batch_experts)
+def stage_experts(
+    ctx: BakeContext,
+    wm: dict[str, str],
+    layer_prefix: str,
+    moe_infix: str,
+    layout_kind: str,
+    moe_layers: list[int],
+    iters: int = 200,
+    batch_experts: int = 16,
+) -> int:
+    log(
+        f"=== STAGE 4: Routed Experts ({len(moe_layers)} layers, layout={layout_kind}, prefix={layer_prefix!r}) "
+        f"AutoRound W4A16 (iters={iters}) ==="
+    )
+    for l in moe_layers:
+        bake_one_expert_layer(
+            ctx, wm, layer_prefix, moe_infix, layout_kind, l, f"experts-L{l:02d}.safetensors",
+            iters=iters, batch_experts=batch_experts,
+        )
     if "mtp.layers.0.mlp.experts.gate_up_proj" in wm:
-        bake_one_expert_layer(ctx, wm, "mtp.", 0, "mtp-experts.safetensors", iters=iters, batch_experts=batch_experts)
-    return n_layers
+        bake_one_expert_layer(
+            ctx, wm, "mtp.", "mlp.", "fused_3d", 0, "mtp-experts.safetensors",
+            iters=iters, batch_experts=batch_experts,
+        )
+    return len(moe_layers)
 
 
 # ---------------------------------------------------------------------------
@@ -934,6 +1088,7 @@ def main() -> None:
     ap.add_argument("--iters", type=int, default=200, help="AutoRound SignSGD iterations per expert (default: 200)")
     ap.add_argument("--gdn-iters", type=int, default=200, help="AutoRound SignSGD iterations per GDN matrix (default: 200)")
     ap.add_argument("--batch-experts", type=int, default=16, help="Experts tuned simultaneously on GPU (default: 16)")
+    ap.add_argument("--layer-prefix", default=None, help="Override tensor layer prefix (default: auto-detect)")
     ap.add_argument("--keep-auto-map", action="store_true", help="Keep auto_map in config.json when remapping agnes_moe -> qwen4_moe")
     ap.add_argument("--work-dir", type=Path, default=Path("/tmp/xenithium_bake"), help="Temporary working directory")
     ap.add_argument(
@@ -977,20 +1132,30 @@ def main() -> None:
         local_only=args.local_only,
     )
     wm = ctx.load_index()
-    log(f"Loaded weight_map ({len(wm)} tensors); {len(ctx.done_files)} output files already present")
+    layer_prefix, moe_infix, layout_kind = detect_moe_layout(wm, forced_prefix=args.layer_prefix)
+    moe_layers = find_moe_layers(wm, layer_prefix, moe_infix, layout_kind)
+    log(
+        f"Loaded weight_map ({len(wm)} tensors); detected MoE layout={layout_kind}, "
+        f"prefix={layer_prefix!r}, infix={moe_infix!r}, layers={len(moe_layers)}; "
+        f"{len(ctx.done_files)} output files already present"
+    )
+    if layer_prefix != DEFAULT_PREFIX or layout_kind != "fused_3d":
+        log("NOTE: Non-Qwen4 MoE layout detected — running in experimental best-effort mode.")
 
-    n_layers = 0
-    while f"{K_PREFIX}layers.{n_layers}.mlp.experts.gate_up_proj" in wm:
-        n_layers += 1
+    n_layers = len(moe_layers)
 
     if args.stage in ("ple", "all"):
         stage_ple(ctx, wm, ple_mode=args.ple)
     if args.stage in ("trunk", "all"):
-        stage_trunk(ctx, wm, ple_mode=args.ple, gdn4=args.gdn4, keep_auto_map=args.keep_auto_map)
+        stage_trunk(
+            ctx, wm, ple_mode=args.ple, gdn4=args.gdn4, keep_auto_map=args.keep_auto_map, layer_prefix=layer_prefix
+        )
     if args.stage == "gdn4" or (args.stage == "all" and args.gdn4):
-        stage_gdn4(ctx, wm, iters=args.gdn_iters)
+        stage_gdn4(ctx, wm, layer_prefix=layer_prefix, iters=args.gdn_iters)
     if args.stage in ("experts", "all"):
-        n_layers = stage_experts(ctx, wm, iters=args.iters, batch_experts=args.batch_experts)
+        n_layers = stage_experts(
+            ctx, wm, layer_prefix, moe_infix, layout_kind, moe_layers, iters=args.iters, batch_experts=args.batch_experts
+        )
     if args.stage in ("readme", "all"):
         stage_readme(ctx, n_layers=n_layers, ple_mode=args.ple, gdn4=args.gdn4, iters=args.iters)
 
