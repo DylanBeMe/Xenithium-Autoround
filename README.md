@@ -8,6 +8,8 @@ Designed to run cleanly on a **single Colab T4 / L4 / A100** (or any local CUDA 
 
 ---
 
+> **Scope & Compatibility Note:** This pipeline is built and validated specifically for **Qwen4-MoE** and **Qwen4-based / Agnes-MoE** models and their fine-tunes (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Agent-Venus-35BA3B`, `Agnes-3.1-Flash`). Experimental best-effort auto-detection for other SwiGLU MoE layouts (`model.layers.*`, per-expert 2D `gate_proj`/`up_proj`/`down_proj` and `w1`/`w3`/`w2`) is included, **but success and downstream engine loader compatibility are not guaranteed for non-Qwen4 architectures.**
+
 ## Features
 
 - **Data-Free Router-Aligned AutoRound (256-Expert Safe):** Standard text calibration datasets starve cold experts in 256-expert MoEs. Anchoring half of each expert's synthetic unit-RMS calibration batch to its own router direction (`mlp.gate.weight[e]`) plus isotropic Gaussian noise guarantees every expert across all 40–48 layers gets well-conditioned signal (~`-75%` to `-85%` output MSE vs RTN).
@@ -17,7 +19,7 @@ Designed to run cleanly on a **single Colab T4 / L4 / A100** (or any local CUDA 
     - `ple-int4` (`g32` + `f16` scales): shrinks the 20B host-RAM table from `19.7 GiB` → **`10.7 GiB`** (Xenithium v0.5.0+).
     - `ple-int8` (per-row `int8` + `f32` scale): `19.7 GiB` (compatible with both Xenithium and B-Line).
   - **Optional GDN INT4 (`--gdn4`):** Emits `gdn-w4.safetensors` (`in_proj_qkv`, `in_proj_z`, `out_proj` for all linear-attention layers, AutoRound W4 g128 sym) while keeping the original BF16 trunk intact — enabling `--gdn-w4 int4` in Xenithium v0.5.0+ to save ~`0.5 GiB` VRAM and fit 48-layer models like `Agnes-3.1-Flash` 100% inside a single 24 GiB Arc Pro B60.
-- **Automatic `agnes_moe` → `qwen4_moe` Config Mapping:** Automatically adapts `Agnes-3.1-Flash` (`48` layers) to Xenithium's `qwen4_moe` schema.
+- **Automatic `agnes_moe` → `qwen4_moe` Config Mapping & Experimental MoE Auto-Detection:** Automatically adapts `Agnes-3.1-Flash` (`48` layers) to Xenithium's `qwen4_moe` schema, and detects both fused 3D (`gate_up_proj`/`down_proj`) and per-expert 2D (`gate_proj`/`up_proj`/`down_proj` or `w1`/`w3`/`w2`) SwiGLU MoE layouts under `model.language_model.` or `model.`.
 - **Resumable:** Automatically skips any output `.safetensors` already present in the destination HF repo or output directory.
 
 ---
@@ -74,6 +76,7 @@ python3 bake_xenithium.py \
 | `--iters` | `200` | AutoRound SignSGD iterations per routed expert |
 | `--gdn-iters` | `200` | AutoRound SignSGD iterations per GDN projection matrix |
 | `--batch-experts` | `16` | Experts tuned in parallel on GPU (increase to `32` on L4/A100 if desired) |
+| `--layer-prefix` | `auto` | Override tensor layer prefix (`model.language_model.`, `model.`, etc.) |
 | `--stage` | `all` | Run a single stage: `check`, `ple`, `trunk`, `gdn4`, `experts`, `readme`, or `all` |
 | `--work-dir` | `/tmp/xenithium_bake` | Scratch directory for streamed shards & temporary outputs |
 
